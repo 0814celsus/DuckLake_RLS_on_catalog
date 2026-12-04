@@ -111,7 +111,7 @@ lake_objects <- function(con) dbGetQuery(con, "
   WHERE v.database_name = 'lake' AND NOT v.internal
   ORDER BY ALL")
 
-short_error <- function(e) substr(gsub("\\s+", " ", conditionMessage(e)), 1, 300)
+short_error <- function(e, n = 300) substr(gsub("\\s+", " ", conditionMessage(e)), 1, n)
 
 # Columns and row count of every visible table and view. A view that uses a
 # hidden column fails to bind: that is the RLS failing closed.
@@ -147,7 +147,8 @@ run_checks <- function(user, token) {
     return(res)
   }
   con <- tryCatch(lake_open(user, token), error = function(e) {
-    res$error <<- paste("ATTACH failed:", short_error(e))
+    res$error <<- paste("ATTACH failed:", short_error(e, 2000))
+    message("ATTACH as ", user, " failed: ", conditionMessage(e))   # app log
     NULL
   })
   if (is.null(con)) return(res)

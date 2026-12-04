@@ -126,9 +126,9 @@ def read_users(path: Path) -> dict[str, str]:
     for line in path.read_text().splitlines():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            if not k.isupper():            # KC_ADMIN_USER etc. are not test users
-                users[k.strip()] = v.strip()
+            k, v = (s.strip() for s in line.split("=", 1))
+            if not k.lower().startswith("kc_"):   # kc_admin_user etc. are not test users
+                users[k] = v
     return users
 
 
