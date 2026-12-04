@@ -146,7 +146,8 @@ def report(user: str, res: dict) -> None:
     if res.get("error"):
         print("  error:", res["error"])
     t = res.get("token") or {}
-    for k in ("preferred_username", "aud", "azp", "groups", "realm_roles", "department", "expires_in_seconds"):
+    for k in ("preferred_username", "aud", "azp", "scope", "resource_access", "groups", "realm_roles",
+              "department", "expires_in_seconds"):
         if k in t:
             print(f"  token {k}: {t[k]}")
     for s in res.get("pg_session") or []:

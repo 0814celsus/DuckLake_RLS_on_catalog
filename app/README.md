@@ -20,7 +20,7 @@ URL: https://minihost.strigo.lab/apps/ducklake-rls/
 |---|---|
 | miniHost `.env` | `PLATFORM_FORWARD_ACCESS_TOKENS=true` |
 | `platform.toml` | `[app] forward_access_token = true`, connection settings in `[env]` |
-| Keycloak, client `platform` | default client scope with Audience `postgres-validator`, Group Membership (`groups`, full path) and User Attribute `department` mappers |
+| Keycloak, client `platform` | access tokens with `aud` = `postgres-validator` **only**, `groups` (full path) and `department`. The validator rejects a token with several audiences unless `azp` is `postgres-validator`, so the default scope `roles` (which adds `account`) is replaced by a User Realm Role mapper on `platform-dedicated` |
 | PostgreSQL | the viewer's login role (ldap2pg) in `ducklake_user`; `pg_hba` line `hostssl … +ducklake_user … oauth` |
 | project secrets | `S3_ACCESS_KEY`, `S3_SECRET_KEY` (MinIO, for reading the Parquet files) |
 | `/data/duckdb-ext` | the self-built v2.0.1 extensions (below) |

@@ -55,6 +55,9 @@ token_summary <- function(token) {
     groups             = flat(cl$groups),
     realm_roles        = flat(cl$realm_access$roles),
     department         = flat(cl$department),
+    scope              = cl$scope %||% "",
+    # client roles; Keycloak adds each of these clients to aud ("audience resolve")
+    resource_access    = flat(names(cl$resource_access)),
     expires_in_seconds = as.integer(cl$exp - as.numeric(Sys.time()))
   )
 }
