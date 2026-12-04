@@ -1,0 +1,21 @@
+# miniHost project "ducklake-rls": shows what the DuckLake catalog's RLS lets
+# the viewer see, using their own Keycloak token. Details: app/README.md.
+runtime = "r"
+
+[app]
+entrypoint = "app"
+# The viewer's Keycloak access token in X-Platform-Access-Token; the app logs
+# in to PostgreSQL with it (OAuth) as that person.
+forward_access_token = true
+idle_timeout = "30m"
+memory = "2g"
+
+[env]
+PG_HOST = "db-01.strigo.lab"
+PG_DATABASE = "pgoauthducklake"
+OAUTH_ISSUER = "https://sso-01.strigo.lab:8443/realms/strigo"
+OAUTH_CLIENT_ID = "postgres-validator"
+# self-built DuckDB v2.0.1 extensions (db-02 has no AVX2), see app/README.md
+DUCKDB_EXTENSION_DIR = "/data/duckdb-ext"
+S3_ENDPOINT = "https://s3-01.strigo.lab:9000"
+# S3_ACCESS_KEY and S3_SECRET_KEY are project secrets

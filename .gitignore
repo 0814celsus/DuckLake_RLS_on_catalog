@@ -1,0 +1,7 @@
+.Renviron
+.Rhistory
+.Rproj.user/
+.quarto/
+*_files/
+*.html
+.env
