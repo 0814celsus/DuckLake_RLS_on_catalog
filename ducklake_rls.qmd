@@ -1,0 +1,551 @@
+---
+title: "DuckLake catalog on PostgreSQL with tag-driven RLS"
+subtitle: "Catalog `pgoauthducklake` on db-01 · DuckDB 2.0.1 on db-02 · data on S3"
+date: today
+format:
+  html:
+    toc: true
+    code-overflow: wrap
+    embed-resources: true
+execute:
+  echo: true
+  warning: true
+---
+
+This document builds the DuckLake catalog step by step and prepares the
+row-level security (RLS) layer from [`docs/ducklake_rls.sql`](docs/ducklake_rls.sql).
+
+| Step | What | Runs as | Status |
+|---|---|---|---|
+| 1 | Connect to PostgreSQL, check the empty database | `dl_admin` | run |
+| 2 | DuckDB 2.0.1 + self-built extensions | local | run |
+| 3 | Session secrets for PostgreSQL and S3 | local | run |
+| 4 | Create the DuckLake catalog, medallion layout (bronze/silver/gold) | `dl_admin` | run |
+| 5 | Readiness check for the RLS script | `dl_admin` | run |
+| 6 | Install `__security` schema and policies | `dl_admin` (superuser) | run |
+| 7 | Controlled keys and tags; grants to Keycloak groups and roles | `dl_admin` | run |
+| 8 | Test as alice, bob, peter through miniHost (OAuth tokens) | readers | run |
+
+## 0. Settings
+
+All credentials come from `.Renviron` in the project root (git-ignored).
+Needed variables:
+
+- `PG_HOST`, `PG_DATABASE`, `PG_USER`, `PG_PASSWORD`: the catalog owner `dl_admin`.
+- `S3_ENDPOINT` (MinIO URL, e.g. `https://s3-01.strigo.lab:9000`), `S3_BUCKET`,
+  `S3_ACCESS_KEY`, `S3_SECRET_KEY`; optional `S3_PREFIX` (default `ducklake/`)
+  and `S3_REGION` (default `us-east-1`).
+
+```{r}
+#| label: setup
+library(DBI)
+readRenviron(".Renviron")   # re-read, in case it changed after the R session started
+
+env <- function(name, default = NA_character_) {
+  v <- Sys.getenv(name, unset = "")
+  if (nzchar(v)) v else default
+}
+
+cfg <- list(
+  catalog_owner = env("PG_USER"),        # dl_admin: creates and writes the lake
+  reader_role   = "ducklake_user",       # ldap2pg group role of alice, bob, christoph, peter
+  ext_repo      = "/home/christoph/src/duckdb-v2.0.1/build/release/repository",
+  data_path     = sprintf("s3://%s/%s", env("S3_BUCKET", "<S3_BUCKET>"), env("S3_PREFIX", "ducklake/"))
+)
+missing_pg <- Filter(function(v) is.na(env(v)), c("PG_HOST", "PG_DATABASE", "PG_USER", "PG_PASSWORD"))
+if (length(missing_pg)) stop("missing in .Renviron: ", paste(missing_pg, collapse = ", "))
+str(cfg)
+```
+
+## 1. PostgreSQL: connect as `dl_admin`
+
+`dl_admin` owns the database `pgoauthducklake`. It is not a superuser and
+has no `BYPASSRLS`, so once step 6 is installed it is subject to the
+owner policy on the tag tables.
+
+```{r}
+#| label: pg-connect
+pg <- dbConnect(
+  RPostgres::Postgres(),
+  host = env("PG_HOST"), dbname = env("PG_DATABASE"),
+  user = env("PG_USER"), password = env("PG_PASSWORD"),
+  sslmode = "require"
+)
+dbGetQuery(pg, "SELECT current_setting('server_version') AS server, current_user,
+                       system_user, current_setting('ssl') AS ssl")
+```
+
+```{r}
+#| label: pg-checks
+dbGetQuery(pg, "
+  SELECT rolname, rolsuper, rolcreaterole, rolbypassrls,
+         has_database_privilege(current_database(), 'CREATE') AS db_create,
+         has_schema_privilege('public', 'CREATE')            AS public_create
+  FROM pg_roles WHERE rolname = current_user")
+
+# The DuckLake catalog will live in schema public: it should be empty now
+dbGetQuery(pg, "SELECT count(*) AS ducklake_tables FROM pg_tables
+                WHERE schemaname = 'public' AND tablename LIKE 'ducklake\\_%'")
+
+# Members of the reader role (synced from FreeIPA by ldap2pg)
+dbGetQuery(pg, "
+  SELECT m.rolname AS member, m.rolcanlogin
+  FROM pg_auth_members am
+  JOIN pg_roles r ON r.oid = am.roleid
+  JOIN pg_roles m ON m.oid = am.member
+  WHERE r.rolname = $1 AND m.rolname <> 'ldap2pg'
+  ORDER BY 1", params = list(cfg$reader_role))
+
+# pg_oauth_keycloak settings the RLS predicates rely on
+dbGetQuery(pg, "SELECT name, setting FROM pg_settings
+                WHERE name IN ('oauth_keycloak.realm_url', 'oauth_keycloak.client_id',
+                               'oauth_keycloak.identity_claim', 'oauth_keycloak.export_claims',
+                               'oauth_keycloak.match_role_to_identity')")
+```
+
+## 2. DuckDB 2.0.1 and extensions
+
+db-02 has no AVX2, so the official DuckDB 2.x extension downloads crash with
+SIGILL. `ducklake`, `postgres_scanner` and `httpfs` are installed from the local
+build of the v2.0.1 tag instead (`NATIVE_ARCH=1`). They match the R package's
+DuckDB version exactly, and because they are unsigned, the connection must
+allow unsigned extensions.
+
+```{r}
+#| label: duckdb
+duck <- dbConnect(duckdb::duckdb(config = list(allow_unsigned_extensions = "true")))
+dbGetQuery(duck, "SELECT version() AS duckdb, (SELECT platform FROM pragma_platform()) AS platform")
+
+for (ext in c("ducklake", "postgres_scanner", "httpfs")) {
+  dbExecute(duck, sprintf("INSTALL %s FROM %s", ext, dbQuoteString(duck, cfg$ext_repo)))
+  dbExecute(duck, sprintf("LOAD %s", ext))
+}
+dbGetQuery(duck, "SELECT extension_name, loaded, extension_version, install_mode
+                  FROM duckdb_extensions()
+                  WHERE extension_name IN ('ducklake', 'postgres_scanner', 'httpfs')")
+```
+
+## 3. Secrets (in memory, this session only)
+
+The unnamed `postgres` secret becomes the default for every PostgreSQL
+connection this DuckDB instance opens, including the one DuckLake opens for
+its catalog. So no password appears in any `ATTACH` string.
+
+```{r}
+#| label: secrets
+qs <- function(x) dbQuoteString(duck, x)
+
+dbExecute(duck, sprintf(
+  "CREATE OR REPLACE SECRET (TYPE postgres, HOST %s, PORT 5432, DATABASE %s, USER %s, PASSWORD %s)",
+  qs(env("PG_HOST")), qs(env("PG_DATABASE")), qs(env("PG_USER")), qs(env("PG_PASSWORD"))))
+
+missing_s3 <- Filter(function(v) is.na(env(v)),
+                     c("S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY"))
+if (length(missing_s3)) stop("missing in .Renviron: ", paste(missing_s3, collapse = ", "))
+
+# DuckDB wants host:port without scheme; the scheme decides USE_SSL
+s3_url  <- env("S3_ENDPOINT")
+s3_host <- sub("^https?://", "", sub("/+$", "", s3_url))
+s3_ssl  <- !grepl("^http://", s3_url)
+
+dbExecute(duck, sprintf(
+  "CREATE OR REPLACE SECRET lake_s3 (TYPE s3, KEY_ID %s, SECRET %s, ENDPOINT %s, REGION %s,
+                                     URL_STYLE 'path', USE_SSL %s, SCOPE %s)",
+  qs(env("S3_ACCESS_KEY")), qs(env("S3_SECRET_KEY")), qs(s3_host),
+  qs(env("S3_REGION", "us-east-1")), tolower(s3_ssl), qs(sprintf("s3://%s", env("S3_BUCKET")))))
+
+dbGetQuery(duck, "SELECT name, type, provider, persistent, scope FROM duckdb_secrets()")
+```
+
+Check that the data path is reachable before creating the catalog. A new or
+empty prefix returns zero rows.
+
+```{r}
+#| label: s3-check
+dbGetQuery(duck, sprintf("SELECT count(*) AS existing_files FROM glob(%s)",
+                         qs(paste0(cfg$data_path, "**"))))
+```
+
+## 4. Create the DuckLake catalog
+
+The first `ATTACH` against an empty database creates the `ducklake_*` tables
+in schema `public`, owned by `dl_admin`. The data path is stored in
+`ducklake_metadata`. Data inlining is switched off so no row data ends up in
+the catalog: every insert goes to Parquet on S3, as `docs/SETUP.md` recommends.
+
+```{r}
+#| label: attach-lake
+dbExecute(duck, sprintf("ATTACH %s AS lake (DATA_PATH %s)",
+                        qs(sprintf("ducklake:postgres:dbname=%s sslmode=require", env("PG_DATABASE"))),
+                        qs(cfg$data_path)))
+dbExecute(duck, "CALL lake.set_option('data_inlining_row_limit', 0)")
+dbGetQuery(duck, "SELECT option_name, value, scope FROM lake.options()
+                  WHERE option_name IN ('data_path', 'data_inlining_row_limit', 'version')")
+```
+
+### Medallion layout with nested schemas
+
+DuckLake spec 1.1 has nested schemas, so the medallion layers and the
+departments under them fit in one catalog: `lake.bronze.sales.orders_raw`,
+`lake.gold.finance.balances`. After `USE lake`, the short form
+`gold.finance.balances` works too.
+
+| Layer | Department schemas | Contents |
+|---|---|---|
+| `main` | | `regions`: untagged reference data, visible to everyone |
+| `bronze` | `sales`, `finance` | raw loads, with PII (`ssn`, `iban`) |
+| `silver` | `sales`, `finance` | cleaned, still row-level, with PII |
+| `gold` | `sales`, `finance` | aggregates and views for analysts |
+
+The first version of this document created flat demo schemas `sales` and
+`hr`. They're dropped here; time travel still reaches them.
+
+```{r}
+#| label: medallion
+for (s in c("sales", "hr")) dbExecute(duck, sprintf("DROP SCHEMA IF EXISTS lake.%s CASCADE", s))
+
+stmts <- c(
+  "CREATE TABLE IF NOT EXISTS lake.main.regions (code VARCHAR, name VARCHAR)",
+  "CREATE SCHEMA lake.bronze", "CREATE SCHEMA lake.silver", "CREATE SCHEMA lake.gold",
+  "CREATE SCHEMA lake.bronze.sales", "CREATE SCHEMA lake.bronze.finance",
+  "CREATE SCHEMA lake.silver.sales", "CREATE SCHEMA lake.silver.finance",
+  "CREATE SCHEMA lake.gold.sales",   "CREATE SCHEMA lake.gold.finance",
+  # bronze: raw loads
+  "CREATE TABLE lake.bronze.sales.orders_raw AS
+     SELECT * FROM (VALUES (1, 'acme',    120.00, '123-45-6789', 'EU', now()),
+                           (2, 'globex',   80.50, '987-65-4321', 'US', now()),
+                           (3, 'initech',  75.00, '777-88-9999', 'EU', now()))
+       t(id, customer, amount, ssn, region, loaded_at)",
+  "CREATE TABLE lake.bronze.finance.invoices_raw AS
+     SELECT * FROM (VALUES (101, 'acme',   120.00, 'AT611904300234573201', now()),
+                           (102, 'globex',  80.50, 'DE89370400440532013000', now()))
+       t(invoice_id, customer, amount, iban, loaded_at)",
+  # silver: cleaned
+  "CREATE TABLE lake.silver.sales.orders AS
+     SELECT id, customer, amount::DECIMAL(10,2) AS amount, ssn, region FROM lake.bronze.sales.orders_raw",
+  "CREATE TABLE lake.silver.finance.invoices AS
+     SELECT invoice_id, customer, amount::DECIMAL(10,2) AS amount, iban FROM lake.bronze.finance.invoices_raw",
+  # gold: aggregates; views reference tables relative to their own schema
+  "CREATE TABLE lake.gold.sales.revenue_by_region AS
+     SELECT region, sum(amount) AS revenue FROM lake.silver.sales.orders GROUP BY ALL",
+  "CREATE VIEW lake.gold.sales.v_top_regions AS
+     SELECT region, revenue FROM revenue_by_region ORDER BY revenue DESC",
+  "CREATE TABLE lake.gold.finance.balances AS
+     SELECT customer, sum(amount) AS balance, any_value(iban) AS iban FROM lake.silver.finance.invoices GROUP BY ALL",
+  "CREATE VIEW lake.gold.finance.v_customer_balance AS SELECT customer, balance, iban FROM balances",
+  "COMMENT ON COLUMN lake.gold.finance.v_customer_balance.balance IS 'open balance in EUR'"
+)
+# build only once, so the document can be re-run / rendered safely
+if (nrow(dbGetQuery(duck, "SELECT 1 FROM duckdb_schemas() WHERE database_name = 'lake' AND schema_name = 'bronze'")) == 0) {
+  for (s in stmts) dbExecute(duck, s)
+}
+
+# full paths: duckdb_tables() shows only the last schema component
+lake_objects <- function(con) dbGetQuery(con, "
+  WITH s AS (SELECT oid, coalesce(parent_schema || '.', '') || schema_name AS path
+             FROM duckdb_schemas() WHERE database_name = 'lake')
+  SELECT s.path AS schema_path, t.table_name AS name, 'table' AS kind
+  FROM duckdb_tables() t JOIN s ON s.oid = t.schema_oid WHERE t.database_name = 'lake'
+  UNION ALL
+  SELECT s.path, v.view_name, 'view'
+  FROM duckdb_views() v JOIN s ON s.oid = v.schema_oid WHERE v.database_name = 'lake' AND NOT v.internal
+  ORDER BY ALL")
+lake_objects(duck)
+```
+
+```{r}
+#| label: read-back
+dbExecute(duck, "USE lake")
+dbGetQuery(duck, "FROM gold.sales.v_top_regions")
+dbGetQuery(duck, "FROM gold.finance.v_customer_balance")
+dbExecute(duck, "USE memory")
+
+# where the rows physically are: Parquet files under the S3 data path
+dbGetQuery(duck, "SELECT data_file, data_file_size_bytes
+                  FROM ducklake_list_files('lake', 'orders', schema => 'silver.sales')")
+```
+
+The same catalog, seen from PostgreSQL:
+
+```{r}
+#| label: pg-catalog
+dbGetQuery(pg, "
+  SELECT c.relname AS catalog_table, pg_get_userbyid(c.relowner) AS owner,
+         c.reltuples::bigint AS approx_rows, c.relrowsecurity AS rls
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'ducklake\\_%'
+  ORDER BY 1")
+dbGetQuery(pg, "SELECT s.schema_id, coalesce(p.schema_name || '.', '') || s.schema_name AS schema_path,
+                       s.parent_schema_id
+                FROM ducklake_schema s LEFT JOIN ducklake_schema p
+                  ON p.schema_id = s.parent_schema_id AND p.end_snapshot IS NULL
+                WHERE s.end_snapshot IS NULL ORDER BY 1")
+```
+
+## 5. Readiness check for the RLS script
+
+`__security.apply_policy()` chooses a predicate for every `ducklake_*` table
+and **denies** any table it doesn't recognize. The script was tested with
+DuckLake spec 1.0 (DuckDB 1.5.6). This catalog was created by DuckDB 2.0.1, so
+first check how the script would classify each table. Anything in
+`deny (unknown)` would be invisible to readers and could break their `ATTACH`.
+
+```{r}
+#| label: rls-readiness
+dbGetQuery(pg, "
+  WITH t AS (
+    SELECT c.relname AS rel,
+           array_agg(a.attname::text) FILTER (WHERE a.attnum > 0 AND NOT a.attisdropped) AS cols
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'ducklake\\_%'
+    GROUP BY c.relname)
+  SELECT rel AS catalog_table, CASE
+    WHEN rel IN ('ducklake_schema','ducklake_view','ducklake_table','ducklake_tag',
+                 'ducklake_column_tag','ducklake_view_column_tag',
+                 'ducklake_metadata','ducklake_macro') THEN 'explicit rule'
+    WHEN rel = 'ducklake_snapshot_changes'               THEN 'deny (by design)'
+    WHEN rel LIKE 'ducklake_inlined_data_%' AND rel <> 'ducklake_inlined_data_tables'
+                                                         THEN 'inlined data: all columns visible'
+    WHEN cols @> ARRAY['table_id','column_id']           THEN 'table + column visible'
+    WHEN cols @> ARRAY['table_id']                       THEN 'table visible'
+    WHEN rel IN ('ducklake_snapshot','ducklake_name_mapping',
+                 'ducklake_macro_impl','ducklake_macro_parameters') THEN 'public'
+    ELSE 'deny (unknown)' END AS rls_rule
+  FROM t ORDER BY 2, 1")
+```
+
+::: {.callout-note}
+## Result on 2026-12-04 (DuckLake spec 1.1, DuckDB 2.0.1)
+
+The new spec-1.1 tables `ducklake_schema_versions`, `ducklake_sort_info`,
+`ducklake_sort_expression` and `ducklake_file_variant_stats` all carry a
+`table_id`, so the existing table and column rules already cover them.
+
+`ducklake_files_scheduled_for_deletion` is denied on purpose: it holds the
+file paths of hidden tables.
+
+`ducklake_view_column_tag` (`view_id, column_name, key, value`) is new in
+spec 1.1. The first check run classified it as `deny (unknown)`.
+`docs/ducklake_rls.sql` now handles it like `ducklake_column_tag`: it has its
+own policy, and controlled view-column tags feed `view_visible()`, so an
+ungranted one hides the whole view. Details and diagrams:
+[`docs/rls_explained.qmd`](docs/rls_explained.qmd).
+:::
+
+## 6. Install the RLS layer (as `dl_admin`, temporarily superuser)
+
+`ducklake_rls.sql` creates the role `__security_admin` (`BYPASSRLS`) and an
+event trigger, and both need a superuser. `dl_admin` was made superuser for this
+step. The script is idempotent, so this chunk can run again after a DuckLake
+upgrade.
+
+::: {.callout-warning}
+## Revoke superuser afterwards
+
+While `dl_admin` is a superuser, it bypasses **all** RLS, including the
+`FORCE ROW LEVEL SECURITY` on the tag tables. Its DuckDB sessions then see
+the classification tags, and the owner policy doesn't protect them. After the
+install, run this as `postgres`: `ALTER ROLE dl_admin NOSUPERUSER;`
+:::
+
+```{r}
+#| label: rls-install
+stopifnot("dl_admin must be superuser for the install" =
+            dbGetQuery(pg, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")$rolsuper)
+Sys.setenv(PGPASSWORD = env("PG_PASSWORD"))
+out <- system2("psql", c("-X", "-v", "ON_ERROR_STOP=1",
+                         "-v", paste0("catalog_owner=", cfg$catalog_owner),
+                         "-v", paste0("reader_role=", cfg$reader_role),
+                         "-f", "docs/ducklake_rls.sql",
+                         shQuote(sprintf("host=%s dbname=%s user=%s sslmode=require",
+                                         env("PG_HOST"), env("PG_DATABASE"), env("PG_USER")))),
+               stdout = TRUE, stderr = TRUE)
+Sys.unsetenv("PGPASSWORD")
+cat(out, sep = "\n")
+if (!is.null(attr(out, "status"))) stop("ducklake_rls.sql failed")
+
+dbGetQuery(pg, "
+  SELECT c.relname AS catalog_table, c.relrowsecurity AS rls, c.relforcerowsecurity AS forced,
+         string_agg(p.polname, ', ' ORDER BY p.polname) AS policies
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_policy p ON p.polrelid = c.oid
+  WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'ducklake\\_%'
+  GROUP BY 1, 2, 3 ORDER BY 1")
+```
+
+## 7. Controlled keys, grants and tags (as `dl_admin`)
+
+Three controlled keys:
+
+- `layer`: `bronze` and `silver` are restricted. `gold` and `main` are open
+  to every reader.
+- `access`: the department schema under each layer.
+- `pii`: columns with personal data, plus a view column.
+
+Principals come from the Keycloak token: `user` (preferred_username), `group`
+(full group path), `role` (realm role) and `department`. The tags come first;
+the grants follow in their own chunk.
+
+```{r}
+#| label: classify
+dbExecute(pg, "INSERT INTO __security.controlled_keys VALUES ('layer'), ('access'), ('pii')
+               ON CONFLICT DO NOTHING")
+
+# tag helpers take schema paths and are idempotent
+tags <- c(
+  "SELECT __security.tag_object('bronze', NULL, 'layer', 'bronze')",
+  "SELECT __security.tag_object('silver', NULL, 'layer', 'silver')",
+  "SELECT __security.tag_object(l || '.' || d, NULL, 'access', d)
+     FROM unnest(ARRAY['bronze', 'silver', 'gold']) l, unnest(ARRAY['sales', 'finance']) d",
+  "SELECT __security.tag_column('bronze.sales',   'orders_raw',   'ssn',  'pii', 'restricted')",
+  "SELECT __security.tag_column('silver.sales',   'orders',       'ssn',  'pii', 'restricted')",
+  "SELECT __security.tag_column('bronze.finance', 'invoices_raw', 'iban', 'pii', 'restricted')",
+  "SELECT __security.tag_column('silver.finance', 'invoices',     'iban', 'pii', 'restricted')",
+  "SELECT __security.tag_column('gold.finance',   'balances',     'iban', 'pii', 'restricted')",
+  "SELECT __security.tag_view_column('gold.finance', 'v_customer_balance', 'iban', 'pii', 'restricted')")
+for (s in tags) dbGetQuery(pg, s)
+```
+
+### Grants: Keycloak groups and realm roles decide
+
+The first grants were placeholders (`/data-engineering`, `/analysts`,
+`pii_reader`, and `department`). The tokens from step 8 carry the real claims:
+FreeIPA groups as full paths, and Keycloak realm roles. Only groups and roles
+grant access now; `department` gets nothing (bob is in `/ducklake-finance`
+but has the department attribute `sales`).
+
+| Principal | Members | Sees |
+|---|---|---|
+| group `/ducklake-sales` (FreeIPA) | christoph, alice | `access=sales` |
+| group `/ducklake-finance` (FreeIPA) | bob, peter | `access=finance` |
+| group `/ducklake-engineering` (FreeIPA, **to create**) | | `layer=bronze`, `layer=silver`, and both departments |
+| realm role `ducklake-pii` (Keycloak, **to create**) | | `pii=restricted`: `ssn`, `iban`, and `v_customer_balance` |
+
+A tag only hides something until a principal of the session is granted it,
+and `layer` and `access` both apply: `bronze.sales` needs `layer=bronze` **and**
+`access=sales`, so the engineering group gets both departments as well. The
+grants for the group and role that don't exist yet take effect as soon as
+someone is in them. This chunk replaces all grants, so it is the single
+source of truth.
+
+```{r}
+#| label: grants
+dbWithTransaction(pg, {
+  dbExecute(pg, "DELETE FROM __security.grants")
+  dbExecute(pg, "
+    INSERT INTO __security.grants (principal_type, principal, tag_key, tag_value) VALUES
+      ('group', '/ducklake-sales',       'access', 'sales'),
+      ('group', '/ducklake-finance',     'access', 'finance'),
+      ('group', '/ducklake-engineering', 'layer',  'bronze'),
+      ('group', '/ducklake-engineering', 'layer',  'silver'),
+      ('group', '/ducklake-engineering', 'access', 'sales'),
+      ('group', '/ducklake-engineering', 'access', 'finance'),
+      ('role',  'ducklake-pii',          'pii',    'restricted')")
+})
+dbGetQuery(pg, "SELECT * FROM __security.grants ORDER BY tag_key, tag_value, principal")
+```
+
+## 8. Test as different users (OAuth)
+
+### Through miniHost: the app `ducklake-rls`
+
+miniHost passes the logged-in user's Keycloak access token to apps that ask
+for it (`[app] forward_access_token = true`, header `X-Platform-Access-Token`).
+The app [`app/app.R`](app/app.R) gives it to DuckDB (`SET GLOBAL
+pg_oauth_token`, per DuckDB instance), attaches the lake `READ_ONLY` as that
+user, and shows the token's claims, the PostgreSQL session, the principals
+and every visible object with its columns and row count:
+<https://minihost.strigo.lab/apps/ducklake-rls/>. Setup: [`app/README.md`](app/README.md).
+
+`tools/e2e_minihost.py` does the same as a browser for every user in `.env`:
+Keycloak login, miniHost, the app over Shiny's websocket.
+
+```sh
+uv run tools/e2e_minihost.py            # alice, bob, peter
+uv run tools/e2e_minihost.py bob --json
+```
+
+::: {.callout-important}
+## The token must have a single audience
+
+`pg_oauth_keycloak` rejects a token with several audiences unless `azp` is
+`postgres-validator`, and miniHost's tokens are issued to its client
+`platform`. Keycloak's default scope `roles` adds the audience `account`
+("audience resolve"), so on client `platform` it is replaced by a *User Realm
+Role* mapper on `platform-dedicated`. The client scope `postgres-access` adds
+`aud = postgres-validator`, `groups` and `department`. Symptom otherwise:
+`FATAL: OAuth bearer authentication failed`.
+:::
+
+Result on 2026-12-04, with the grants from step 7. Every user logs in as
+`system_user = oauth:<user>`.
+
+| User | Groups in the token | Sees |
+|---|---|---|
+| alice | `/ducklake-sales` | `gold.sales.revenue_by_region`, `gold.sales.v_top_regions`, `main.regions` |
+| bob | `/ducklake-finance` (department `sales` is ignored) | `gold.finance.balances` without `iban`, `main.regions` |
+| peter | `/ducklake-finance` | `gold.finance.balances` without `iban`, `main.regions` |
+
+Nobody sees bronze or silver (nobody is in `/ducklake-engineering` yet) or
+PII (nobody has the role `ducklake-pii`). `v_customer_balance` is hidden as a
+whole, because its `iban` view column is PII. The row counts come from the
+Parquet files on S3.
+
+### Alternative: device flow in R
+
+Each reader gets a fresh DuckDB instance whose catalog connection
+authenticates with that user's Keycloak access token (`PGOAUTHTOKEN`), and
+attaches `READ_ONLY`. The tokens come from the device-flow helper
+[`R/oauth_device.R`](R/oauth_device.R): it prints a Keycloak link and code,
+you log in as the user in a browser (a private window per user), and it
+returns the token.
+
+::: {.callout-note}
+## Needs a device-flow client
+
+A **public** client in realm `strigo` with *OAuth 2.0 Device Authorization
+Grant* enabled whose tokens carry `aud = postgres-validator` **only**, plus
+`groups` (full path). `pgoauthducklake` is such a client (full scope off, one
+scoped realm role). Put its id into `.Renviron` as `KC_CLIENT_ID` and restart
+R. Not run yet.
+:::
+
+```{r}
+#| label: device-login
+#| eval: false
+source("R/oauth_device.R")
+tokens <- list()
+tokens$alice <- kc_device_login()$access_token   # log in as alice
+str(token_summary(tokens$alice))                 # check aud, groups, department
+```
+
+
+```{r}
+#| label: as-user
+#| eval: false
+as_user <- function(user, token) {
+  Sys.setenv(PGOAUTHTOKEN = token)
+  on.exit(Sys.unsetenv("PGOAUTHTOKEN"), add = TRUE)
+  d <- dbConnect(duckdb::duckdb(config = list(allow_unsigned_extensions = "true")))
+  on.exit(dbDisconnect(d, shutdown = TRUE), add = TRUE)
+  for (ext in c("ducklake", "postgres_scanner", "httpfs")) dbExecute(d, sprintf("LOAD %s", ext))
+  dbExecute(d, sprintf(
+    "ATTACH 'ducklake:postgres:host=%s dbname=%s user=%s sslmode=require
+             oauth_issuer=https://sso-01.strigo.lab:8443/realms/strigo oauth_client_id=postgres-validator'
+     AS lake (READ_ONLY)", env("PG_HOST"), env("PG_DATABASE"), user))
+  list(principals = dbGetQuery(d, "FROM postgres_query('__ducklake_metadata_lake',
+                                    'SELECT * FROM __security.my_principals()')"),
+       objects = lake_objects(d))
+}
+as_user("alice", tokens$alice)
+```
+
+## Clean up
+
+```{r}
+#| label: cleanup
+dbDisconnect(duck, shutdown = TRUE)
+dbDisconnect(pg)
+```

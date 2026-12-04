@@ -5,3 +5,6 @@
 *_files/
 *.html
 .env
+__pycache__/
+# local connection notes, not for the public repo
+pg_details.txt

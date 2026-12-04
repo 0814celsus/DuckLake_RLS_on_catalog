@@ -1,0 +1,583 @@
+---
+title: "How the DuckLake catalog RLS works"
+subtitle: "Implementation of `docs/ducklake_rls.sql` for DuckLake spec 1.0 and 1.1"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    embed-resources: true
+    code-overflow: wrap
+    mermaid:
+      theme: neutral
+---
+
+DuckLake keeps its catalog (schemas, tables, views, columns, files, statistics)
+as ordinary rows in PostgreSQL tables named `ducklake_*`. DuckDB reads those
+rows when it attaches the lake and builds its catalog from them. The RLS layer
+puts a PostgreSQL row-level security policy on every one of those tables, so
+each reader gets only the rows for objects they may see. To DuckDB, a hidden
+object simply doesn't exist.
+
+## The big picture
+
+```{mermaid}
+flowchart TB
+  KC["Keycloak, realm strigo"] -- "access token:<br/>groups, roles, department" --> DD["DuckDB 2.0.1 on db-02<br/>ducklake + postgres_scanner"]
+  DD -- "ATTACH ducklake:postgres: READ_ONLY<br/>OAUTHBEARER" --> VAL
+
+  subgraph pg["PostgreSQL db-01"]
+    VAL["pg_oauth_keycloak validates the token"] --> GUC["session settings<br/>system_user = oauth:alice<br/>session_groups_json, session_roles_json, session_claims"]
+    GUC --> MP["__security.my_principals()"]
+    MP --> PRED["visibility predicates<br/>schema_visible, table_visible, view_visible, column_visible"]
+    PRED --> POL["RLS policies on all ducklake_* tables"]
+  end
+
+  POL -- "visible catalog rows only" --> DD
+  DD -- "reads Parquet files<br/>(not covered by RLS)" --> S3[("MinIO s3://ducklake/ducklake/")]
+```
+
+1. The reader connects to PostgreSQL with a Keycloak access token.
+   `pg_oauth_keycloak` validates it and writes the token's identity, groups,
+   realm roles and `department` claim into session settings that the user
+   can't change.
+2. `__security.my_principals()` turns those settings into a list of
+   *principals*.
+3. Every catalog row passes through a policy whose predicate decides, from
+   the **tags** on the object and the **grants** to those principals,
+   whether the row is returned.
+4. DuckDB builds its catalog from what comes back.
+
+## Vocabulary
+
+| Term | Meaning | Where it lives |
+|---|---|---|
+| **Tag** | A `(key, value)` pair on a schema, table, view, table column or view column | DuckLake's own tables `ducklake_tag`, `ducklake_column_tag`, `ducklake_view_column_tag` |
+| **Controlled key** | A tag key with access meaning, e.g. `access`, `pii`. Tags with other keys (`comment`) are ignored by RLS | `__security.controlled_keys` |
+| **Grant** | Principal → `(key, value)`: "members of `/sales` may see `access = sales`" | `__security.grants` |
+| **Principal** | Who the session is: `user`, `group`, `role`, `department` | Derived from the token per session |
+
+Principals only exist when the session really logged in through OAuth
+(`system_user LIKE 'oauth:%'` and `oauth_keycloak.authenticated = on`). A
+password or peer session can't fake them, even if it could set the settings.
+
+| Principal type | Source |
+|---|---|
+| `user` | `system_user` without the `oauth:` prefix (the `preferred_username` claim) |
+| `group` | `oauth_keycloak.session_groups_json`: Keycloak groups with full path, e.g. `/sales` |
+| `role` | `oauth_keycloak.session_roles_json`: realm roles, e.g. `pii_reader` |
+| `department` | `oauth_keycloak.session_claims → department`: string or array |
+
+## The rule
+
+```{mermaid}
+flowchart TD
+  A["catalog row of object X<br/>schema, table, view, column, file, statistics …"] --> B{"controlled tag on X<br/>or what X belongs to?"}
+  B -- "no" --> VIS["visible"]
+  B -- "yes" --> C{"every such tag granted<br/>to one of my principals?"}
+  C -- "yes" --> VIS
+  C -- "no, one is missing" --> HID["hidden: the row is filtered out"]
+```
+
+- **AND across tags:** an object tagged `access = sales` *and* `pii = restricted`
+  needs both grants.
+- **OR across principals:** one matching grant, to any principal of the
+  session, covers a tag.
+- **Inheritance:** a table or view is hidden when its schema, or any parent
+  of its schema, is hidden: a tag on `bronze` hides `bronze.sales` and
+  everything in it. A nested column (STRUCT/LIST child) is hidden when any
+  parent column is.
+- **Untagged objects are visible.**
+- **All snapshots count:** tags are evaluated regardless of `begin_snapshot`
+  and `end_snapshot`, so time travel to before an object was classified
+  doesn't reveal it.
+
+## Data model
+
+```{mermaid}
+erDiagram
+  controlled_keys ||--o{ grants : "tag_key"
+  ducklake_schema ||--o{ ducklake_schema : "parent_schema_id"
+  ducklake_schema ||--o{ ducklake_table : "schema_id"
+  ducklake_schema ||--o{ ducklake_view : "schema_id"
+  ducklake_table ||--o{ ducklake_column : "table_id"
+  ducklake_column ||--o{ ducklake_column_tag : "table_id + column_id"
+  ducklake_view ||--o{ ducklake_view_column_tag : "view_id"
+  ducklake_schema ||--o{ ducklake_tag : "object_id"
+  ducklake_table ||--o{ ducklake_tag : "object_id"
+  ducklake_view ||--o{ ducklake_tag : "object_id"
+
+  controlled_keys {
+    text key PK
+  }
+  grants {
+    text principal_type PK "user, group, role, department"
+    text principal PK
+    text tag_key PK
+    text tag_value PK
+  }
+  ducklake_tag {
+    bigint object_id "schema_id, table_id or view_id"
+    text key
+    text value
+  }
+  ducklake_column_tag {
+    bigint table_id
+    bigint column_id
+    text key
+    text value
+  }
+  ducklake_view_column_tag {
+    bigint view_id "spec 1.1"
+    text column_name
+    text key
+    text value
+  }
+  ducklake_schema {
+    bigint schema_id
+    text schema_name
+    bigint parent_schema_id "spec 1.1, NULL at top level"
+  }
+  ducklake_view {
+    bigint view_id
+    bigint schema_id
+    text view_name
+    text sql "columns are derived from this"
+  }
+  ducklake_column {
+    bigint table_id
+    bigint column_id
+    text column_name
+    bigint parent_column
+  }
+```
+
+`__security.controlled_keys` and `__security.grants` are the only new tables.
+The classification itself is stored in DuckLake's own tag tables, with a
+controlled key.
+
+## Roles and ownership
+
+```{mermaid}
+flowchart LR
+  SU(["postgres<br/>superuser"])
+  SA(["__security_admin<br/>NOLOGIN, BYPASSRLS"])
+  OW(["dl_admin<br/>catalog owner, DuckDB writer"])
+  RD(["ducklake_user<br/>alice, bob, christoph, peter"])
+
+  ET["event trigger, on_ddl(),<br/>apply_policy()"]
+  SEC[("controlled_keys, grants")]
+  PF["predicate functions<br/>SECURITY DEFINER"]
+  HF["tag_object, tag_column,<br/>tag_view_column, untag"]
+  DL[("ducklake_* tables")]
+
+  SU -.-> ET
+  SA -.-> SEC
+  SA -.-> PF
+  SA -.-> HF
+  OW -.-> DL
+  OW -- "edits" --> SEC
+  OW -- "calls" --> HF
+  RD -- "SELECT through<br/>ducklake_read policies" --> DL
+  ET -- "ENABLE RLS,<br/>CREATE POLICY" --> DL
+  HF -- "writes controlled tags" --> DL
+  PF -- "reads every row,<br/>bypassing RLS" --> DL
+```
+
+Why a separate `__security_admin` with `BYPASSRLS`:
+
+- The predicates must see **all** tags, including the ones the policies hide.
+  Without `BYPASSRLS`, their own queries would also go through RLS. Since
+  there's no policy for that role, they would find no tags at all, so every
+  object would look untagged. That fails open.
+- Readers call the predicates, which run as `SECURITY DEFINER` with a fixed
+  `search_path`, so a reader can't swap in their own functions or tables.
+
+Dotted lines mean "owns". Solid lines show what each part does.
+
+`dl_admin` owns the catalog tables, so the policies (`TO ducklake_user`)
+don't filter its own access to them, with one exception: the tag tables (next
+section).
+
+## Policies, table by table
+
+`__security.apply_policy()` picks one predicate per catalog table. It
+recognizes tables by name, and otherwise by their columns (`table_id`,
+`column_id`). Anything it doesn't recognize is **denied**.
+
+```{mermaid}
+flowchart LR
+  subgraph pol["ducklake_read policy on"]
+    PS["ducklake_schema"]
+    PT["ducklake_table"]
+    PD["data_file, delete_file,<br/>table_stats, sort_info,<br/>schema_versions …"]
+    PC["ducklake_column,<br/>file_column_stats,<br/>table_column_stats …"]
+    PV["ducklake_view"]
+    PTG["ducklake_tag"]
+    PCT["ducklake_column_tag"]
+    PVT["ducklake_view_column_tag"]
+    PI["ducklake_inlined_data_*"]
+  end
+  PS --> SV["schema_visible(schema_id)"]
+  PT --> TV["table_visible(table_id)"]
+  PD --> TV
+  PC --> TV
+  PC --> CV["column_visible(table_id, column_id)"]
+  PCT --> TV
+  PCT --> CV
+  PV --> VV["view_visible(view_id)"]
+  PVT --> VV
+  PTG --> AOV["any_object_visible(object_id)"]
+  PI --> TFV["table_fully_visible(table_id)"]
+  AOV --> SV
+  AOV --> OV["object_visible(id)"]
+  AOV --> TV
+  AOV --> VV
+  TV --> SV
+  TV --> OV
+  VV --> SV
+  VV --> OV
+  SV --> TG
+  VV --> VCV["view_columns_visible(view_id)"]
+  TFV --> TV
+  OV --> TG["tag_granted(key, value)"]
+  CV --> TG
+  VCV --> TG
+  TFV --> TG
+  TG --> MP["my_principals()"]
+  TG --> GRT[("grants")]
+```
+
+| Catalog table | Predicate in the `ducklake_read` policy |
+|---|---|
+| `ducklake_schema` | `schema_visible(schema_id)`: the schema's own tags and those of every parent schema |
+| `ducklake_table` | `table_visible(table_id)`: the table's own tags and its schema chain's |
+| `ducklake_view` | `view_visible(view_id)`: the view's own tags, **its view-column tags** and its schema chain's |
+| `ducklake_tag` | `NOT is_controlled(key) AND any_object_visible(object_id)` |
+| `ducklake_column_tag` | `NOT is_controlled(key) AND table_visible(table_id) AND column_visible(table_id, column_id)` |
+| `ducklake_view_column_tag` | `NOT is_controlled(key) AND view_visible(view_id)` (new) |
+| `ducklake_metadata` | `scope_id IS NULL OR any_object_visible(scope_id)` |
+| `ducklake_macro` | `schema_visible(schema_id) AND object_visible(macro_id)` |
+| tables with `table_id` + `column_id`: `ducklake_column`, `file_column_stats`, `table_column_stats`, `file_variant_stats`, `partition_column` | `table_visible(table_id) AND column_visible(table_id, column_id)` |
+| tables with `table_id`: `data_file`, `delete_file`, `column_mapping`, `table_stats`, `partition_info`, `file_partition_value`, `inlined_data_tables`, `sort_info`, `sort_expression`, `schema_versions` | `table_visible(table_id)` |
+| `ducklake_inlined_data_<table>_<version>` | `table_fully_visible(<table>)`: real row data, only if **every** column is visible |
+| `ducklake_snapshot`, `name_mapping`, `macro_impl`, `macro_parameters` | `true` |
+| `ducklake_snapshot_changes` | `false`: its free-text change log names every table ever created |
+| `ducklake_files_scheduled_for_deletion`, and any unknown table | `false`: deny until reviewed |
+
+### Tag tables: hidden from everyone, owner included
+
+The three tag tables also get `FORCE ROW LEVEL SECURITY` and a second policy
+for the catalog owner:
+
+```sql
+CREATE POLICY ducklake_owner ON ducklake_view_column_tag FOR ALL TO dl_admin
+  USING (NOT __security.is_controlled(key))
+  WITH CHECK (NOT __security.is_controlled(key));
+```
+
+So rows with a controlled key are invisible to every DuckDB session, and
+`dl_admin` can't insert, change or end them directly. DuckDB 1.5.6 refused
+to attach a catalog with non-`comment` column tags. DuckDB 2.0.1 accepts them,
+but the classification should stay under the control of the helper functions.
+`comment` tags, which DuckDB writes for `COMMENT ON`, pass through unchanged.
+
+```{mermaid}
+sequenceDiagram
+  participant O as dl_admin
+  participant H as tag_view_column (definer)
+  participant T as ducklake_view_column_tag
+  O->>H: tag_view_column('gold.finance','v_customer_balance','iban','pii','restricted')
+  H->>H: runs as __security_admin (BYPASSRLS)
+  H->>H: schema_by_path('gold.finance'), then the view_id
+  H->>T: INSERT (view_id, 'iban', snapshot, NULL, 'pii', 'restricted')
+  O-xT: direct INSERT with key 'pii': rejected by WITH CHECK
+  Note over O,T: DuckDB as owner: COMMENT ON COLUMN writes key 'comment', allowed
+```
+
+## Table columns and view columns
+
+`ducklake_column_tag` and `ducklake_view_column_tag` use the **same
+pattern**:
+
+1. The tag table's own policy hides controlled tags and rows of invisible
+   objects.
+2. A predicate reads the controlled tags and feeds the visibility of the
+   object they belong to.
+
+The consequence differs, because the two kinds of columns are stored
+differently:
+
+```{mermaid}
+flowchart TB
+  subgraph T["table column"]
+    direction LR
+    T0[("ducklake_column_tag<br/>ssn: pii = restricted")] -- "column_visible() = false" --> T1[("ducklake_column rows<br/>id, customer, amount, ssn, region")]
+    T1 -- "the ssn row is filtered out" --> T2["DuckDB builds silver.sales.orders<br/>with id, customer, amount, region"]
+  end
+  subgraph V["view column"]
+    direction LR
+    V3[("ducklake_view_column_tag<br/>iban: pii = restricted")] -- "view_columns_visible() = false" --> V1[("ducklake_view row<br/>sql = SELECT customer, balance, iban FROM balances")]
+    V1 -- "no column rows to filter:<br/>the whole view row is filtered out" --> V4["DuckDB has no<br/>gold.finance.v_customer_balance"]
+  end
+  T ~~~ V
+```
+
+- **Table column:** a column is a row in `ducklake_column`. Filtering that row
+  removes the column, and the rest of the table stays usable.
+- **View column:** a view is stored as SQL text. DuckDB derives the column
+  list by binding that SQL, so there's no per-column catalog row to filter.
+  Removing only the column would mean rewriting the SQL per user, which RLS
+  can't do. So a controlled view-column tag that isn't granted hides the
+  **whole view**. That fails closed, the same way `table_fully_visible()`
+  treats inlined row data.
+
+The column name in `tag_view_column()` isn't checked against the view,
+because the view's columns don't exist until DuckDB binds it. The name
+documents *why* the view is classified, and DuckDB uses it to attach
+`comment` tags to the right column.
+
+Views are also protected indirectly. A view that selects a column hidden from
+the reader fails to bind for that reader. That also fails closed, but with an
+error instead of the view being absent.
+
+## Nested schemas: the medallion layout
+
+DuckLake spec 1.1 lets schemas contain schemas
+(`ducklake_schema.parent_schema_id`). The lake uses this for a medallion
+layout with one sub-schema per department:
+
+```{mermaid}
+flowchart TB
+  L["lake"] --> M["main<br/>regions"]
+  L --> B["bronze<br/>tag layer = bronze"]
+  L --> S["silver<br/>tag layer = silver"]
+  L --> G["gold<br/>untagged"]
+  B --> BS["bronze.sales<br/>access = sales<br/>orders_raw"]
+  B --> BF["bronze.finance<br/>access = finance<br/>invoices_raw"]
+  S --> SS["silver.sales<br/>access = sales<br/>orders"]
+  S --> SF["silver.finance<br/>access = finance<br/>invoices"]
+  G --> GS["gold.sales<br/>access = sales<br/>revenue_by_region, v_top_regions"]
+  G --> GF["gold.finance<br/>access = finance<br/>balances, v_customer_balance"]
+```
+
+**Visibility walks up the chain.** `schema_visible(schema_id)` collects the
+schema and all its parents with a recursive query and requires every
+controlled tag on any of them to be granted. So `silver.sales.orders` needs
+`layer = silver` (from `silver`) **and** `access = sales` (from
+`silver.sales`). Layer and department are classified independently, with one
+tag each, instead of one tag per combination.
+
+```{mermaid}
+flowchart LR
+  T["silver.sales.orders"] --> TV["table_visible()"]
+  TV --> SV["schema_visible(silver.sales)"]
+  SV --> C1["silver.sales: access = sales"]
+  SV --> C2["silver: layer = silver"]
+  C1 --> AND{"all granted?"}
+  C2 --> AND
+```
+
+**Names are paths.** Schema names are unique only under the same parent:
+there are three schemas named `sales`. The helpers therefore take a dotted
+path and resolve it one component at a time with `schema_by_path()`:
+
+```sql
+SELECT __security.tag_object('gold.finance', NULL, 'access', 'finance');  -- schema
+SELECT __security.tag_column('silver.sales', 'orders', 'ssn', 'pii', 'restricted');
+SELECT __security.tag_object('sales', NULL, 'access', 'x');
+-- ERROR: schema sales not found   (no top-level schema of that name)
+```
+
+`schema_by_path()` is not granted to readers: it would return the ids of
+schemas they can't see. On a spec-1.0 catalog, without `parent_schema_id`,
+the path is a plain schema name and `schema_visible()` falls back to
+`object_visible()`.
+
+**Hidden parents hide the children, and an empty parent stays visible.**
+carol, with no grants, still sees the schema `gold` (untagged), but not
+`gold.sales` or `gold.finance`, and not `bronze` or `silver` at all.
+
+## What a reader's ATTACH looks like
+
+```{mermaid}
+sequenceDiagram
+  autonumber
+  participant A as alice (DuckDB)
+  participant PG as PostgreSQL
+  participant VAL as pg_oauth_keycloak
+  participant SEC as __security functions
+  participant S3 as MinIO
+  A->>PG: connect user=alice, OAUTHBEARER token
+  PG->>VAL: validate token (signature, issuer, audience, expiry)
+  VAL-->>PG: ok: system_user = oauth:alice, session settings set
+  A->>PG: SELECT ... FROM ducklake_schema, ducklake_table, ducklake_view, ducklake_column ...
+  PG->>SEC: policy predicate for each row
+  SEC->>SEC: my_principals() from session settings
+  SEC-->>PG: true or false
+  PG-->>A: visible rows only
+  A->>A: build the catalog: hidden objects don't exist
+  A->>S3: read Parquet files of visible tables
+```
+
+## Catalog tables created later
+
+DuckDB creates `ducklake_inlined_data_<table>_<version>` tables on the fly,
+and a DuckLake upgrade can add new catalog tables. An event trigger secures
+them as soon as they're created:
+
+```{mermaid}
+flowchart LR
+  D["DuckDB creates<br/>ducklake_inlined_data_4_1"] --> E["event trigger<br/>on ddl_command_end"]
+  E --> F["on_ddl()"]
+  F --> G["apply_policy(table)"]
+  G --> H{"known table?"}
+  H -- "yes" --> I["policy with the matching predicate"]
+  H -- "no" --> J["policy USING (false):<br/>deny until reviewed"]
+```
+
+The view-column parts are installed only when `ducklake_view_column_tag`
+exists (spec ≥ 1.1). For a spec-1.0 catalog, `view_columns_visible()` is a
+stub that returns `true`. After upgrading a catalog from 1.0 to 1.1, re-run the
+script. That's safe: the script is idempotent (see below).
+
+## Worked example
+
+The medallion catalog from `ducklake_rls.qmd`, with these grants and tags (as
+in `test_rls_local.R`):
+
+```sql
+INSERT INTO __security.controlled_keys VALUES ('layer'), ('access'), ('pii');
+INSERT INTO __security.grants VALUES
+  ('group',      '/data-engineering', 'layer',  'bronze'),
+  ('group',      '/data-engineering', 'layer',  'silver'),
+  ('group',      '/analysts',         'layer',  'silver'),
+  ('group',      '/data-engineering', 'access', 'sales'),
+  ('group',      '/data-engineering', 'access', 'finance'),
+  ('department', 'sales',             'access', 'sales'),
+  ('department', 'finance',           'access', 'finance'),
+  ('role',       'pii_reader',        'pii',    'restricted');
+-- layers
+SELECT __security.tag_object('bronze', NULL, 'layer', 'bronze');
+SELECT __security.tag_object('silver', NULL, 'layer', 'silver');
+-- departments, in every layer
+SELECT __security.tag_object(l || '.' || dept, NULL, 'access', dept)
+  FROM unnest(ARRAY['bronze','silver','gold']) l, unnest(ARRAY['sales','finance']) dept;
+-- table columns and a view column
+SELECT __security.tag_column('bronze.sales', 'orders_raw', 'ssn',  'pii', 'restricted');
+SELECT __security.tag_column('silver.sales', 'orders',     'ssn',  'pii', 'restricted');
+SELECT __security.tag_column('gold.finance', 'balances',   'iban', 'pii', 'restricted');
+SELECT __security.tag_view_column('gold.finance', 'v_customer_balance', 'iban', 'pii', 'restricted');
+```
+
+| Reader | Principals | bronze | silver | gold.sales | gold.finance |
+|---|---|---|---|---|---|
+| alice | department `sales`, group `/analysts` | no | `sales.orders` without `ssn` | `revenue_by_region`, `v_top_regions` | no |
+| bob | department `finance` | no | no | no | `balances` without `iban`; **no** `v_customer_balance` (view column `pii`) |
+| carol | none | no | no | no | no |
+| dave | group `/data-engineering`, role `pii_reader` | everything, with `ssn` | everything, with `ssn` | everything | everything, with `iban` |
+
+Everyone sees `main.regions` (untagged). After `USE lake`, short names such
+as `gold.sales.v_top_regions` work, and views resolve unqualified table names
+relative to their own schema.
+
+## How this was verified
+
+[`test_rls_local.R`](test_rls_local.R) tests the **policy logic only, without
+OAuth**. It runs the real script against a throwaway PostgreSQL 17 (db-02 has
+no PostgreSQL 18 server) with the medallion catalog created by DuckDB 2.0.1
+(spec 1.1, nested schemas).
+PostgreSQL 17 has no OAuth, so the test readers log in over localhost without
+credentials. `my_principals()` is replaced by a stub that reads each reader's
+principals from a per-role setting. Everything downstream of it is the real
+script.
+
+::: {.callout-warning}
+## Not covered by this test
+
+- Keycloak token validation, and `pg_oauth_keycloak` writing the session
+  settings.
+- The real `my_principals()`, including its `system_user LIKE 'oauth:%'`
+  check.
+- DuckDB 2.0.1 passing the token through `PGOAUTHTOKEN`.
+- Anything specific to PostgreSQL 18.
+
+The script itself is installed on db-01 (PostgreSQL 18.7 with
+`pg_oauth_keycloak`, step 6 of `ducklake_rls.qmd`), and a reader without
+OAuth sees no principals there: only `main` and `gold`, only `main.regions`.
+The test with real Keycloak tokens is step 8.
+:::
+
+Result: **27 of 28 checks pass**:
+
+- Objects and schema paths per reader (every cell of the table above),
+  checked through a DuckDB `READ_ONLY` attach for each reader.
+- Column hiding: alice gets `silver.sales.orders` without `ssn`, bob gets
+  `gold.finance.balances` without `iban`, dave gets both.
+- Short names after `USE lake`, and dave can query the classified view.
+- `tag_object('gold.sales', ...)` tags exactly `gold.sales`, not the other two
+  schemas named `sales`. A bare `sales` is refused.
+- Readers see `comment` tags of visible views and never a controlled tag, and
+  read only the `ducklake_schema` rows they may see.
+- `dl_admin` sees no controlled view-column tags, can't insert one directly,
+  and its DuckDB session still sees all nine objects and can `COMMENT ON` a
+  classified view column without removing the classification.
+- Readers can't call `tag_view_column()` or `schema_by_path()`.
+- `ALTER VIEW ... RENAME` keeps the `view_id`, so the classification follows.
+- A replaced `gold.finance.balances` stays hidden from carol, because the
+  schema tag still applies.
+- `untag()` also removes view-column tags.
+- Installing the script twice works.
+
+The one failing check is the known gap below.
+
+## Known gaps
+
+**1. `CREATE OR REPLACE` drops the classification (fail-open).** Replacing a
+view or table writes a new `view_id` or `table_id`. Tags point at ids, so the
+new object loses its own table, view and column tags. Tags on its schema
+chain still apply. The failing check: a replaced `gold.finance.balances`
+shows `iban` to bob again.
+
+```{mermaid}
+flowchart LR
+  A["gold.finance.balances<br/>table_id 12"] -- "tag iban: pii = restricted" --> T[("ducklake_column_tag<br/>table_id 12")]
+  A -- "CREATE OR REPLACE TABLE" --> B["gold.finance.balances<br/>table_id 20"]
+  B -. "no column tag on table_id 20" .-> X["iban visible to everyone<br/>who sees gold.finance"]
+```
+
+This was already true for table and view tags before spec 1.1. `RENAME`
+isn't affected. Until it's fixed: re-tag after every replace, and classify
+at schema level where possible (`schema_id` stays stable). A fix could be a
+commit-time trigger on `ducklake_view` and `ducklake_table` that copies
+controlled tags from the object that ended in the same snapshot under the
+same schema and name.
+
+**2. The catalog isn't the data.** Parquet files contain every column. Anyone
+with read access to the S3 prefix can read them directly. Scope storage
+credentials per schema or table prefix, or use an encrypted DuckLake.
+
+**3. Readers must attach `READ_ONLY`.** A writer with a filtered view of the
+catalog could allocate ids that collide with rows it can't see.
+
+**4. Some roles bypass RLS:** the catalog owner (except on the tag tables),
+superusers and `BYPASSRLS` roles. The validator refuses OAuth logins to
+superuser and `BYPASSRLS` roles by default.
+
+## Changes to `ducklake_rls.sql` in this revision
+
+- `ducklake_view_column_tag` gets a `ducklake_read` policy, `FORCE ROW LEVEL
+  SECURITY` and the owner policy, like the other tag tables.
+- New `view_columns_visible()`, used by `view_visible()`, and through it by
+  `any_object_visible()` and every policy that depends on views.
+- New helper `tag_view_column()`. `untag()` now also clears view-column tags.
+- **Nested schemas (spec 1.1):** new `schema_visible()` walks
+  `parent_schema_id`, and the schema, table, view and macro policies use it.
+  New `schema_by_path()` resolves dotted paths for the helpers. Tagging is
+  idempotent: the same tag twice inserts one row.
+- **Bug fix:** re-running the script used to fail with *permission denied for
+  function apply_policy*. `REVOKE ... ON ALL FUNCTIONS` ran as
+  `__security_admin` and also hit the superuser-owned `apply_policy()` from
+  the previous run. The existing end-to-end test never noticed, because it
+  drops the schema before every install. The grants are now limited to the
+  functions `__security_admin` owns.
