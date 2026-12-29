@@ -12,10 +12,12 @@
 #   Rscript docs/test_rls_local.R docs/ducklake_rls.sql /tmp/lakedata
 #
 # Catalog: medallion layers as nested schemas (DuckLake spec 1.1)
-#   lake.main.regions                       untagged reference data
+#   lake.main.regions                       access=public, reference data
 #   lake.bronze.{sales,finance}.*_raw       layer=bronze  + access=<dept>
 #   lake.silver.{sales,finance}.*           layer=silver  + access=<dept>
 #   lake.gold.{sales,finance}.*             access=<dept>
+# access is set twice: on the department schema (restricts everything in it) and,
+# with tag_all(), on every table and view (without it they stay hidden).
 suppressMessages(library(DBI))
 args    <- commandArgs(TRUE)
 script  <- args[1]
@@ -125,9 +127,14 @@ principals <- list(
 for (u in names(principals))
   psql(sprintf("ALTER ROLE %s IN DATABASE lake SET test.principals = '%s'", u, principals[[u]]))
 
-cat("== 4. classification as dl_admin (schema paths)\n")
+cat("== 4a. nothing has an access tag yet\n")
+d <- duck_session("dave"); v <- visible(d); dbDisconnect(d, shutdown = TRUE)
+check("nobody sees a table or view before the classification", length(v$objects), 0)
+check("waiting() lists all 9 tables and views", pgq("SELECT count(*) AS n FROM __security.waiting()", "dl_admin")$n, 9)
+
+cat("== 4b. classification as dl_admin (schema paths)\n")
 psql(user = "dl_admin", "
-  INSERT INTO __security.controlled_keys VALUES ('layer'), ('access'), ('pii');
+  INSERT INTO __security.controlled_keys VALUES ('layer'), ('access'), ('pii') ON CONFLICT DO NOTHING;
   INSERT INTO __security.grants VALUES
     ('group',      '/data-engineering', 'layer',  'bronze'),
     ('group',      '/data-engineering', 'layer',  'silver'),
@@ -141,6 +148,9 @@ psql(user = "dl_admin", "
   SELECT __security.tag_object('silver', NULL, 'layer', 'silver');
   SELECT __security.tag_object(l || '.' || dept, NULL, 'access', dept)
     FROM unnest(ARRAY['bronze','silver','gold']) l, unnest(ARRAY['sales','finance']) dept;
+  SELECT __security.tag_all('main', 'public');
+  SELECT __security.tag_all(l || '.' || dept, dept)
+    FROM unnest(ARRAY['bronze','silver','gold']) l, unnest(ARRAY['sales','finance']) dept;
   SELECT __security.tag_column('bronze.sales', 'orders_raw', 'ssn', 'pii', 'restricted');
   SELECT __security.tag_column('silver.sales', 'orders', 'ssn', 'pii', 'restricted');
   SELECT __security.tag_column('gold.finance', 'balances', 'iban', 'pii', 'restricted');
@@ -152,6 +162,8 @@ check("tag_object('gold.sales') tagged gold.sales, not bronze.sales or silver.sa
   c("bronze.sales", "gold.sales", "silver.sales"))
 check("bare name 'sales' (no top-level schema of that name) is refused",
   refused(psql(user = "dl_admin", "SELECT __security.tag_object('sales', NULL, 'access', 'x')")), "refused")
+
+check("nothing is waiting any more", pgq("SELECT count(*) AS n FROM __security.waiting()", "dl_admin")$n, 0)
 
 cat("== 5. readers through DuckDB (READ_ONLY)\n")
 want <- list(
@@ -201,6 +213,9 @@ check("owner cannot insert a controlled tag directly",
       refused(psql(user = "dl_admin", "INSERT INTO ducklake_tag VALUES (1, 1, NULL, 'access', 'x')")), "refused")
 check("reader cannot call tag_view_column",
       refused(psql(user = "alice", "SELECT __security.tag_view_column('gold.sales','v_top_regions','x','pii','x')")), "refused")
+check("reader cannot call waiting() or tag_all()",
+      c(refused(psql(user = "carol", "SELECT * FROM __security.waiting()")),
+        refused(psql(user = "carol", "SELECT __security.tag_all('main', 'public')"))), "refused")
 check("reader cannot call schema_by_path (would reveal hidden schema ids)",
       refused(psql(user = "carol", "SELECT __security.schema_by_path('bronze.sales')")), "refused")
 
@@ -228,10 +243,35 @@ d <- duck_session("carol"); v <- visible(d); dbDisconnect(d, shutdown = TRUE)
 check("replaced gold.finance.balances stays hidden from carol (the schema tag still applies)",
       "gold.finance.balances" %in% v$objects, FALSE)
 d <- duck_session("bob"); bal <- visible(d)$cols("gold.finance", "balances"); dbDisconnect(d, shutdown = TRUE)
-check("KNOWN GAP: replaced gold.finance.balances keeps iban hidden from bob (column tag is lost)",
-      "iban" %in% bal, FALSE)
+check("replaced gold.finance.balances keeps its tags: bob still sees it, without iban", bal, c("customer", "balance"))
 
-cat("== 9. untag\n")
+cat("== 9. new objects (tags are inherited or missing, never open by default)\n")
+d <- duck_session("dl_admin", read_only = FALSE)
+for (s in c(
+  "CREATE TABLE lake.main.copy AS SELECT customer, iban FROM lake.gold.finance.balances",
+  "CREATE VIEW lake.main.v_copy AS SELECT customer, iban AS account FROM lake.gold.finance.balances",
+  "ALTER TABLE lake.main.regions ADD COLUMN remark VARCHAR")) dbExecute(d, s)
+inl <- tryCatch({
+  dbExecute(d, "CALL lake.set_option('data_inlining_row_limit', 10)")
+  dbExecute(d, "CREATE TABLE lake.main.inl AS SELECT 1 AS a"); "ran"
+}, error = function(e) if (grepl("inlining is not allowed", conditionMessage(e))) "refused" else conditionMessage(e))
+check("data inlining is refused, for the owner too", inl, "refused")
+dbDisconnect(d, shutdown = TRUE)
+check("the new table, view and column wait for a decision",
+      pgq("SELECT name FROM __security.waiting()", "dl_admin")$name, c("main.copy", "main.v_copy", "main.regions.remark"))
+psql(user = "dl_admin", "SELECT __security.tag_object('main', 'copy', 'access', 'public');
+                         SELECT __security.tag_object('main', 'v_copy', 'access', 'public');")
+d <- duck_session("carol"); v <- visible(d)
+check("carol sees the released copy", "main.copy" %in% v$objects, TRUE)
+check("the copied iban got the pii tag by its name", v$cols("main", "copy"), "customer")
+check("a view that names iban got the tag too, even under an alias", "main.v_copy (view)" %in% v$objects, FALSE)
+check("the new column of main.regions still waits", v$cols("main", "regions"), c("code", "name"))
+dbDisconnect(d, shutdown = TRUE)
+psql(user = "dl_admin", "SELECT __security.accept_columns('main', 'regions')")
+d <- duck_session("carol"); reg <- visible(d)$cols("main", "regions"); dbDisconnect(d, shutdown = TRUE)
+check("after accept_columns() carol sees it", reg, c("code", "name", "remark"))
+
+cat("== 10. untag\n")
 n <- pgq("SELECT __security.untag('pii', 'restricted') AS n", user = "dl_admin")$n
 cat("  untag removed", n, "rows\n")
 d <- duck_session("bob"); v <- visible(d); dbDisconnect(d, shutdown = TRUE)

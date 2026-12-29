@@ -43,7 +43,7 @@ INSERT INTO lk.sales.orders VALUES (3,'initech',75,'777-88-9999','EU');
 
 echo "== 2. install RLS + tags + grants"
 $PSQL -c "CREATE ROLE carol LOGIN" 2>/dev/null; $PSQL -c "CREATE ROLE dave LOGIN" 2>/dev/null
-$PSQL -c "DROP SCHEMA IF EXISTS __security CASCADE; DELETE FROM ducklake_tag WHERE key IN ('access','pii'); DELETE FROM ducklake_column_tag WHERE key IN ('access','pii');" >/dev/null
+$PSQL -c "DROP SCHEMA IF EXISTS __security CASCADE; DELETE FROM ducklake_tag WHERE key IN ('access','pii'); DELETE FROM ducklake_column_tag WHERE key IN ('access','pii','review');" >/dev/null
 $PSQL -v catalog_owner=lake_owner -v reader_role=lake_reader -f "$HERE/ducklake_rls.sql" || exit 1
 $PSQL <<'SQL' || exit 1
 GRANT lake_reader TO alice, bob, carol, dave;
@@ -55,7 +55,9 @@ INSERT INTO __security.grants VALUES
   ('role',       'pii_reader', 'pii',    'restricted')   -- realm role pii_reader sees PII
 ON CONFLICT DO NOTHING;
 SELECT __security.tag_object('hr', NULL, 'access', 'hr');
+SELECT __security.tag_all('hr', 'hr');                                   -- every table and view needs its own access tag
 SELECT __security.tag_object('sales', 'v_orders', 'access', 'sales');
+SELECT __security.tag_object('sales', 'orders', 'access', 'public');     -- every reader, but without ssn
 SELECT __security.tag_column('sales', 'orders', 'ssn', 'pii', 'restricted');
 SQL
 

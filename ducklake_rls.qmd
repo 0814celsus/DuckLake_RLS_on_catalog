@@ -192,7 +192,7 @@ departments under them fit in one catalog: `lake.bronze.sales.orders_raw`,
 
 | Layer | Department schemas | Contents |
 |---|---|---|
-| `main` | | `regions`: untagged reference data, visible to everyone |
+| `main` | | `regions`: reference data, released to everyone (`access = public`) |
 | `bronze` | `sales`, `finance` | raw loads, with PII (`ssn`, `iban`) |
 | `silver` | `sales`, `finance` | cleaned, still row-level, with PII |
 | `gold` | `sales`, `finance` | aggregates and views for analysts |
@@ -285,7 +285,7 @@ dbGetQuery(pg, "SELECT s.schema_id, coalesce(p.schema_name || '.', '') || s.sche
 ## 5. Readiness check for the RLS script
 
 `__security.apply_policy()` chooses a predicate for every `ducklake_*` table
-and **denies** any table it doesn't recognize. The script was tested with
+and gives readers no access to a table it doesn't recognize. The script was tested with
 DuckLake spec 1.0 (DuckDB 1.5.6). This catalog was created by DuckDB 2.0.1, so
 first check how the script would classify each table. Anything in
 `deny (unknown)` would be invisible to readers and could break their `ATTACH`.
@@ -304,14 +304,14 @@ dbGetQuery(pg, "
   SELECT rel AS catalog_table, CASE
     WHEN rel IN ('ducklake_schema','ducklake_view','ducklake_table','ducklake_tag',
                  'ducklake_column_tag','ducklake_view_column_tag',
-                 'ducklake_metadata','ducklake_macro') THEN 'explicit rule'
+                 'ducklake_metadata','ducklake_macro',
+                 'ducklake_macro_impl','ducklake_macro_parameters') THEN 'explicit rule'
     WHEN rel = 'ducklake_snapshot_changes'               THEN 'deny (by design)'
-    WHEN rel LIKE 'ducklake_inlined_data_%' AND rel <> 'ducklake_inlined_data_tables'
-                                                         THEN 'inlined data: all columns visible'
+    WHEN rel ~ '^ducklake_inlined_data_[0-9]+_[0-9]+$'   THEN 'inlined data: must be empty'
+    WHEN rel ~ '^ducklake_inlined_delete_[0-9]+$'        THEN 'table visible'
     WHEN cols @> ARRAY['table_id','column_id']           THEN 'table + column visible'
     WHEN cols @> ARRAY['table_id']                       THEN 'table visible'
-    WHEN rel IN ('ducklake_snapshot','ducklake_name_mapping',
-                 'ducklake_macro_impl','ducklake_macro_parameters') THEN 'public'
+    WHEN rel IN ('ducklake_snapshot','ducklake_name_mapping') THEN 'public'
     ELSE 'deny (unknown)' END AS rls_rule
   FROM t ORDER BY 2, 1")
 ```
@@ -329,7 +329,7 @@ file paths of hidden tables.
 `ducklake_view_column_tag` (`view_id, column_name, key, value`) is new in
 spec 1.1. The first check run classified it as `deny (unknown)`.
 `docs/ducklake_rls.sql` now handles it like `ducklake_column_tag`: it has its
-own policy, and controlled view-column tags feed `view_visible()`, so an
+own policy, and controlled view-column tags feed `visible_views()`, so an
 ungranted one hides the whole view. Details and diagrams:
 [`docs/rls_explained.qmd`](docs/rls_explained.qmd).
 :::
@@ -337,7 +337,9 @@ ungranted one hides the whole view. Details and diagrams:
 ## 6. Install the RLS layer (as `dl_admin`, temporarily superuser)
 
 `ducklake_rls.sql` creates the role `__security_admin` (`BYPASSRLS`) and an
-event trigger, and both need a superuser. `dl_admin` was made superuser for this
+event trigger, and both need a superuser. It also creates the roles
+`lake_writer` (for jobs) and `lake_security` (for tags and grants); other names
+with `-v writer_role=...` and `-v security_role=...`. `dl_admin` was made superuser for this
 step. The script is idempotent, so this chunk can run again after a DuckLake
 upgrade.
 
@@ -381,7 +383,10 @@ Three controlled keys:
 
 - `layer`: `bronze` and `silver` are restricted. `gold` and `main` are open
   to every reader.
-- `access`: the department schema under each layer.
+- `access`: the department schema under each layer, and every table and view.
+  Without an `access` tag of its own a table or view is hidden from readers:
+  `tag_all()` sets it for everything in a schema that has none yet. New objects
+  wait in `__security.waiting()`.
 - `pii`: columns with personal data, plus a view column.
 
 Principals come from the Keycloak token: `user` (preferred_username), `group`
@@ -404,8 +409,13 @@ tags <- c(
   "SELECT __security.tag_column('bronze.finance', 'invoices_raw', 'iban', 'pii', 'restricted')",
   "SELECT __security.tag_column('silver.finance', 'invoices',     'iban', 'pii', 'restricted')",
   "SELECT __security.tag_column('gold.finance',   'balances',     'iban', 'pii', 'restricted')",
-  "SELECT __security.tag_view_column('gold.finance', 'v_customer_balance', 'iban', 'pii', 'restricted')")
+  "SELECT __security.tag_view_column('gold.finance', 'v_customer_balance', 'iban', 'pii', 'restricted')",
+  # last, once the columns are protected: release the tables and views
+  "SELECT __security.tag_all('main', 'public')",
+  "SELECT __security.tag_all(l || '.' || d, d)
+     FROM unnest(ARRAY['bronze', 'silver', 'gold']) l, unnest(ARRAY['sales', 'finance']) d")
 for (s in tags) dbGetQuery(pg, s)
+dbGetQuery(pg, "SELECT * FROM __security.waiting()")   # should be empty
 ```
 
 ### Grants: Keycloak groups and realm roles decide
@@ -479,7 +489,9 @@ Role* mapper on `platform-dedicated`. The client scope `postgres-access` adds
 `FATAL: OAuth bearer authentication failed`.
 :::
 
-Result on 2026-12-04, with the grants from step 7. Every user logs in as
+Result on 2026-12-04, with the grants from step 7 and the previous version of
+the script (untagged objects visible). With the `tag_all()` calls above the
+current version should give the same result; not repeated yet. Every user logs in as
 `system_user = oauth:<user>`.
 
 | User | Groups in the token | Sees |
