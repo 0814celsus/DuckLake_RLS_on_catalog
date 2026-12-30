@@ -271,7 +271,31 @@ psql(user = "dl_admin", "SELECT __security.accept_columns('main', 'regions')")
 d <- duck_session("carol"); reg <- visible(d)$cols("main", "regions"); dbDisconnect(d, shutdown = TRUE)
 check("after accept_columns() carol sees it", reg, c("code", "name", "remark"))
 
-cat("== 10. untag\n")
+cat("== 10. partition values (ducklake_file_partition_value has no column_id)\n")
+d <- duck_session("dl_admin", read_only = FALSE)
+for (s in c(
+  "CREATE TABLE lake.main.part (id INTEGER, region VARCHAR, iban VARCHAR)",
+  "ALTER TABLE lake.main.part SET PARTITIONED BY (iban, bucket(8, region))",
+  "INSERT INTO lake.main.part SELECT i, ['AT', 'DE'][i % 2 + 1], 'IBAN' || (i % 3) FROM range(12) t(i)",
+  "ALTER TABLE lake.main.part SET PARTITIONED BY (bucket(8, region))",
+  "INSERT INTO lake.main.part SELECT i, ['AT', 'DE'][i % 2 + 1], 'IBAN' || (i % 3) FROM range(12, 24) t(i)"
+)) dbExecute(d, s)
+dbDisconnect(d, shutdown = TRUE)
+psql(user = "dl_admin", "SELECT __security.tag_object('main', 'part', 'access', 'public')")
+part <- function(user) pgq("SELECT partition_value AS v FROM ducklake_file_partition_value", user)$v
+check("carol sees no partition value of iban", grep("IBAN", part("carol"), value = TRUE), character())
+check("carol sees the values of region, from both partition specs (6 + 2 files)", length(part("carol")), 8)
+check("dave sees every value", c(length(part("dave")), sort(unique(grep("IBAN", part("dave"), value = TRUE)))),
+      c("14", "IBAN0", "IBAN1", "IBAN2"))
+# DuckLake skips files by their bucket() values: a missing value would drop rows without an error
+for (u in c("carol", "dave")) {
+  d <- duck_session(u)
+  check(sprintf("%s filters by region and gets every row", u),
+        dbGetQuery(d, "SELECT count(*) AS n FROM lake.main.part WHERE region = 'DE'")$n, 12)
+  dbDisconnect(d, shutdown = TRUE)
+}
+
+cat("== 11. untag\n")
 n <- pgq("SELECT __security.untag('pii', 'restricted') AS n", user = "dl_admin")$n
 cat("  untag removed", n, "rows\n")
 d <- duck_session("bob"); v <- visible(d); dbDisconnect(d, shutdown = TRUE)

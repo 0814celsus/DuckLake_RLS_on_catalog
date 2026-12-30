@@ -268,7 +268,8 @@ flowchart LR
 | `ducklake_view_column_tag` | rows of visible views, without controlled keys |
 | `ducklake_metadata` | global settings, and those of visible objects |
 | tables with `table_id` + `column_id`: `ducklake_column`, `file_column_stats`, `table_column_stats`, `file_variant_stats`, `partition_column` | rows of visible tables, without `hidden_columns()` |
-| tables with `table_id`: `data_file`, `delete_file`, `column_mapping`, `table_stats`, `partition_info`, `file_partition_value`, `inlined_data_tables`, `sort_info`, `sort_expression`, `schema_versions` | rows of visible tables |
+| tables with `table_id`: `data_file`, `delete_file`, `column_mapping`, `table_stats`, `partition_info`, `inlined_data_tables`, `sort_info`, `sort_expression`, `schema_versions` | rows of visible tables |
+| `ducklake_file_partition_value` | rows of visible tables, without values of `hidden_columns()`. It has no `column_id`, so `visible_partition_values()` finds the column through the partition spec of the file |
 | `ducklake_inlined_data_<table>_<version>` | nothing in practice, because inlined rows are refused; the policy requires that **every** column is visible |
 | `ducklake_inlined_delete_<table>` | the row numbers deleted from a visible table. Without them, deleted rows would come back |
 | `ducklake_snapshot`, `name_mapping` | everything |
