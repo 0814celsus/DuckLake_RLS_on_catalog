@@ -273,6 +273,20 @@ SET search_path = pg_catalog, pg_temp SET jit = off AS $$
      GROUP BY 1 HAVING bool_and(t.schema_id IN (SELECT __security.visible_schemas()))
 $$;
 
+-- ducklake_file_partition_value holds partition values in clear text and has no
+-- column_id.  Which column a value belongs to is recorded in the partition spec
+-- the file was written with.  Only for tables with a hidden column: the values
+-- that belong to a visible column.  A value without a known column stays hidden.
+CREATE OR REPLACE FUNCTION __security.visible_partition_values()
+RETURNS TABLE (data_file_id bigint, partition_key_index bigint) LANGUAGE sql STABLE SECURITY DEFINER PARALLEL SAFE
+SET search_path = pg_catalog, pg_temp SET jit = off AS $$
+    WITH hidden AS MATERIALIZED (SELECT h.table_id, h.column_id FROM __security.hidden_columns() h)
+    SELECT f.data_file_id, p.partition_key_index FROM public.ducklake_data_file f
+      JOIN public.ducklake_partition_column p ON p.partition_id = f.partition_id AND p.table_id = f.table_id
+     WHERE f.table_id IN (SELECT h.table_id FROM hidden h)
+       AND (p.table_id, p.column_id) NOT IN (SELECT h.table_id, h.column_id FROM hidden h)
+$$;
+
 -- A view's columns are derived from its SQL, not stored as rows, so a view
 -- column that is not granted hides the whole view.
 \if :has_view_column_tag
@@ -980,6 +994,12 @@ BEGIN
         WHEN rel ~ '^ducklake_inlined_data_\d+_\d+$'
              THEN format('(SELECT %1$s IN (SELECT __security.visible_tables()) AND %1$s NOT IN (SELECT h.table_id FROM __security.hidden_columns() h))',
                          (regexp_match(rel, '^ducklake_inlined_data_(\d+)_\d+$'))[1])
+        -- values of a hidden column, file by file.  Not simply 'false': DuckLake
+        -- looks up bucket() values here to skip files, and a value that is missing
+        -- for a visible column would silently drop rows from the result.
+        WHEN rel = 'ducklake_file_partition_value'
+             THEN in_tables || ' AND (table_id NOT IN (SELECT h.table_id FROM __security.hidden_columns() h)'
+                            || ' OR (data_file_id, partition_key_index) IN (SELECT v.data_file_id, v.partition_key_index FROM __security.visible_partition_values() v))'
         WHEN cols @> ARRAY['table_id','column_id'] THEN in_tables || ' AND ' || in_columns
         WHEN cols @> ARRAY['table_id']             THEN in_tables
         WHEN rel IN ('ducklake_snapshot', 'ducklake_name_mapping') THEN 'true'
